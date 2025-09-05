@@ -1,0 +1,88 @@
+# PlatformIO
+.pio
+.vscode/.browse.c_cpp.db*
+.vscode/c_cpp_properties.json
+.vscode/launch.json
+.vscode/ipch
+
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# Compiled Dynamic libraries
+*.so
+*.dylib
+*.dll
+
+# Compiled Static libraries
+*.lai
+*.la
+*.a
+*.lib
+
+# Executables
+*.exe
+*.out
+*.app
+
+# IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
+
+# Android specific
+gps-app/app/build/
+gps-app/build/
+gps-app/.gradle/
+gps-app/local.properties
+gps-app/app/debug.keystore
+gps-app/app/release.keystore
+gps-app/app/*.apk
+gps-app/app/*.aab
+gps-app/.idea/
+gps-app/*.iml
+gps-app/app/*.iml
+
+# Android Studio
+*.hprof
+captures/
+.externalNativeBuild/
+.cxx/
+
+# ESP32 specific
+.pioenvs/
+.piolibdeps/
+.pio/
+.vscode/
+*.bin
+*.elf
+*.map
+
+
+
+
+
