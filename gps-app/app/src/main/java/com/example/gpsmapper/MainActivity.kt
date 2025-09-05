@@ -95,6 +95,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var hasRouteBeenPlotted = false
     private var isProgrammaticZoom = false
     private var isMapRotationActive = false
+    
+    // ESP32 GPS system variables
+    private var esp32GpsAvailable = false
+    private var lastEsp32GpsTime = 0L
 
     // Sensor and Compass
     private var sensorManager: SensorManager? = null
@@ -313,7 +317,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             onConnectionStateChanged = { isConnected ->
                 isBleGpsActive = isConnected
                 runOnUiThread {
-                    gpsSourceButton.text = if (isConnected) "Source: ESP32 GPS" else "Source: Phone GPS"
+                    gpsSourceButton.text = if (isConnected) "Source: ESP32 GPS ✓" else "Source: ESP32 GPS (No data)"
                     val message = if (isConnected) "Connected to ESP32" else "Disconnected from ESP32"
                     Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
                 }
@@ -324,14 +328,44 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 // Check if it's GPS data (lat,lon format)
                 val parts = gpsData.split(",")
                 if (parts.size == 2) {
-                    val lat = parts[0].toDoubleOrNull()
-                    val lon = parts[1].toDoubleOrNull()
-                    if (lat != null && lon != null) {
-                        val location = Location("ble").apply {
-                            latitude = lat
-                            longitude = lon
+                    val latRaw = parts[0].toDoubleOrNull()
+                    val lonRaw = parts[1].toDoubleOrNull()
+                    if (latRaw != null && lonRaw != null) {
+                        runOnUiThread { 
+                            // Only plot coordinates if they're not 0.0,0.0
+                            if (latRaw != 0.0 || lonRaw != 0.0) {
+                                // Convert from degrees+decimal minutes to decimal degrees
+                                val latDecimal = convertToDecimalDegrees(latRaw)
+                                val lonDecimal = convertToDecimalDegrees(lonRaw)
+                                
+                                val location = Location("esp32_gps").apply {
+                                    latitude = latDecimal
+                                    longitude = lonDecimal
+                                }
+                                
+                                // Update ESP32 GPS system - ESP32 GPS is now available
+                                esp32GpsAvailable = true
+                                lastEsp32GpsTime = System.currentTimeMillis()
+                                
+                                // Update map with ESP32 GPS coordinates
+                                updateCurrentLocation(location, "ESP32")
+                                
+                                // Show success toast with converted coordinates
+                                Toast.makeText(this, "🎯 ESP32 GPS: $latDecimal,$lonDecimal", Toast.LENGTH_SHORT).show()
+                                Log.d("MainActivity", "🎯 Plotted ESP32 GPS coordinates: $latDecimal,$lonDecimal (Raw: $latRaw,$lonRaw)")
+                                
+                                // Update GPS source button text
+                                gpsSourceButton.text = "Source: ESP32 GPS ✓"
+                                
+                            } else {
+                                // Show no fix message
+                                Toast.makeText(this, "📡 ESP32 GPS: No fix (0.0,0.0)", Toast.LENGTH_SHORT).show()
+                                Log.d("MainActivity", "📡 ESP32 GPS: No fix yet")
+                                
+                                // Update GPS source button text
+                                gpsSourceButton.text = "Source: ESP32 GPS (No Fix)"
+                            }
                         }
-                        runOnUiThread { updateCurrentLocation(location) }
                     }
                 } else {
                     // Handle non-GPS messages (like test data from ESP32)
@@ -363,6 +397,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         // Update start button initial state
         updateStartButtonState()
+        
+        // Set initial GPS source button text
+        gpsSourceButton.text = "Source: ESP32 GPS ✓"
     }
 
     private fun initializeViews() {
@@ -822,22 +859,43 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (ActivityCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
             fusedLocationClient.lastLocation.addOnSuccessListener { location: Location? ->
                 location?.let {
-                    updateCurrentLocation(it)
+                    updateCurrentLocation(it, "Phone")
                 }
             }
         }
     }
 
-    private fun updateCurrentLocation(location: Location) {
+    /**
+     * Convert coordinates from degrees+decimal minutes format to decimal degrees
+     * ESP32 GPS sends coordinates like: 1254.741089 (12 degrees, 54.741089 minutes)
+     * We need to convert to: 12.912351 (12 + 54.741089/60)
+     */
+    private fun convertToDecimalDegrees(coordinate: Double): Double {
+        // Extract degrees (integer part of coordinate/100)
+        val degrees = (coordinate / 100).toInt()
+        // Extract minutes (remainder after removing degrees)
+        val minutes = coordinate - (degrees * 100)
+        // Convert to decimal degrees
+        return degrees + (minutes / 60.0)
+    }
+    
+
+    private fun updateCurrentLocation(location: Location, source: String = "Unknown") {
         currentLocation = GeoPoint(location.latitude, location.longitude)
         currentLocationMarker?.let { mapView.overlays.remove(it) }
+        
+        // Create marker with different title and icon based on GPS source
+        val isESP32GPS = source == "ESP32"
         currentLocationMarker = Marker(mapView).apply {
             position = currentLocation!!
-            title = "📍 Current Location"
+            title = if (isESP32GPS) "🛰️ ESP32 GPS Location" else "📍 Phone GPS Location"
             icon = resources.getDrawable(android.R.drawable.ic_menu_mylocation, null)
             setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
         }
         mapView.overlays.add(currentLocationMarker)
+
+        // Log the location update
+        Log.d("MainActivity", "📍 Updated location: ${location.latitude}, ${location.longitude} (Source: $source)")
 
         if (!isProgrammaticZoom) {
             // Only check and plot if not currently in a programmatic zoom
@@ -846,6 +904,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         if (isGpsTracking) {
             checkRouteProgress(location)
+        }
+
+        // Auto-zoom to ESP32 GPS location when first received
+        if (isESP32GPS) {
+            zoomToCurrentLocationSafely(location)
         }
 
         mapView.invalidate()
@@ -892,7 +955,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(locationResult: LocationResult) {
-                locationResult.lastLocation?.let { updateCurrentLocation(it) }
+                locationResult.lastLocation?.let { location ->
+                    // Only use phone GPS if ESP32 GPS is not available
+                    if (!esp32GpsAvailable) {
+                        updateCurrentLocation(location, "Phone")
+                        Log.d("MainActivity", "📱 Using Phone GPS (ESP32 GPS not available)")
+                    } else {
+                        Log.d("MainActivity", "🎯 ESP32 GPS is active, ignoring phone GPS")
+                    }
+                }
             }
         }
         fusedLocationClient.requestLocationUpdates(locationRequest, locationCallback!!, Looper.getMainLooper())
@@ -1107,3 +1178,4 @@ data class NavigationStep(
     val bearing: Int,
     val location: GeoPoint
 )
+

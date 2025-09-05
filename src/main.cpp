@@ -5,27 +5,42 @@
 #include <BLE2902.h>
 #include <Wire.h>
 #include <LiquidCrystal_I2C.h>
+#include <Adafruit_GPS.h>
 
 // BLE Configuration - MUST match Android app UUIDs
 #define SERVICE_UUID "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CHARACTERISTIC_UUID "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define DEVICE_NAME "ESP32-GPS-Tracker"
 
-// LCD Configuration
+// LCD Configuration (from commit 5d032119e247e80d2d15f8bff39ff7699660b239)
 #define LCD_I2C_ADDRESS 0x27
 #define LCD_COLUMNS 16
 #define LCD_ROWS 2
-#define SDA_PIN 25
-#define SCL_PIN 26
+#define SDA_PIN 25  // GPIO 25 (Pin 9) - LEFT SIDE
+#define SCL_PIN 26  // GPIO 26 (Pin 10) - LEFT SIDE
+
+// GPS Configuration (from commit 5d032119e247e80d2d15f8bff39ff7699660b239)
+#define GPS_RX_PIN 27  // GPS TX → ESP32 RX (GPIO 27, Pin 11) - LEFT SIDE
+#define GPS_TX_PIN -1  // Not used (RX-only connection)
+#define GPS_BAUD_RATE 9600
 
 // Create objects
 LiquidCrystal_I2C lcd(LCD_I2C_ADDRESS, LCD_COLUMNS, LCD_ROWS);
+HardwareSerial gpsSerial(2); // Use Serial2 for GPS
+Adafruit_GPS GPS(&gpsSerial);
 
 // BLE objects
 BLEServer* pServer = NULL;
 BLECharacteristic* pCharacteristic = NULL;
 bool deviceConnected = false;
 bool oldDeviceConnected = false;
+
+// GPS variables
+bool gpsInitialized = false;
+bool gpsHasFix = false;
+float gpsLatitude = 0.0;
+float gpsLongitude = 0.0;
+uint8_t gpsSatellites = 0;
 
 // BLE Server Callbacks
 class MyServerCallbacks: public BLEServerCallbacks {
@@ -39,7 +54,11 @@ class MyServerCallbacks: public BLEServerCallbacks {
       lcd.setCursor(0, 0);
       lcd.print("BLE: CONNECTED");
       lcd.setCursor(0, 1);
-      lcd.print("Android App");
+      if (gpsHasFix) {
+        lcd.print("GPS: FIX");
+      } else {
+        lcd.print("GPS: NO FIX");
+      }
     };
 
     void onDisconnect(BLEServer* pServer) {
@@ -84,6 +103,29 @@ void setup() {
   lcd.print("ESP32 BLE GPS");
   lcd.setCursor(0, 1);
   lcd.print("Initializing...");
+  
+  // Initialize GPS (from commit 5d032119e247e80d2d15f8bff39ff7699660b239)
+  Serial.println("🔵 Initializing GPS...");
+  gpsSerial.begin(GPS_BAUD_RATE, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
+  GPS.begin(GPS_BAUD_RATE);
+  GPS.sendCommand(PMTK_SET_NMEA_OUTPUT_RMCGGA);
+  GPS.sendCommand(PMTK_SET_NMEA_UPDATE_1HZ);
+  GPS.sendCommand(PGCMD_ANTENNA);
+  gpsInitialized = true;
+  Serial.println("✅ GPS initialized");
+  
+  // Test GPS connection
+  delay(2000);
+  Serial.println("🔍 Testing GPS connection...");
+  if (gpsSerial.available()) {
+    Serial.println("✅ GPS module is responding");
+  } else {
+    Serial.println("❌ GPS module not responding - check connections!");
+    Serial.println("   GPS TX (module) → ESP32 RX (GPIO 27, Pin 11)");
+    Serial.println("   GPS VCC → 3.3V (Pin 1)");
+    Serial.println("   GPS GND → GND (Pin 14)");
+    Serial.println("   Note: GPS TX only connection (RX not used)");
+  }
   
   Serial.println("==========================================");
   Serial.println("ESP32 BLE TEST FIRMWARE");
@@ -158,6 +200,60 @@ void setup() {
 }
 
 void loop() {
+  // Process GPS data
+  if (gpsInitialized) {
+    // Read GPS data continuously
+    while (gpsSerial.available()) {
+      char c = GPS.read();
+      
+      // Check for new NMEA sentence
+      if (GPS.newNMEAreceived()) {
+        char* nmea = GPS.lastNMEA();
+        Serial.println("📡 NMEA: " + String(nmea)); // Debug: show raw NMEA data
+        
+        if (GPS.parse(nmea)) {
+          // Update GPS data
+          gpsHasFix = GPS.fix;
+          if (gpsHasFix) {
+            gpsLatitude = GPS.latitude;
+            gpsLongitude = GPS.longitude;
+            gpsSatellites = GPS.satellites;
+            Serial.println("🎯 GPS Fix acquired: " + String(gpsLatitude, 6) + "," + String(gpsLongitude, 6) + " (" + String(gpsSatellites) + " sats)");
+            Serial.println("   HDOP: " + String(GPS.HDOP, 1) + " | Speed: " + String(GPS.speed, 1) + " km/h");
+            
+            // Send GPS coordinates to Android for plotting (only if not 0.0,0.0)
+            if (deviceConnected && pCharacteristic != NULL) {
+              if (gpsLatitude != 0.0 || gpsLongitude != 0.0) {
+                // Convert from degrees+decimal minutes to decimal degrees
+                float latDecimal = GPS.latitudeDegrees + (GPS.latitude / 60.0);
+                float lonDecimal = GPS.longitudeDegrees + (GPS.longitude / 60.0);
+                
+                String gpsData = String(latDecimal, 6) + "," + String(lonDecimal, 6);
+                pCharacteristic->setValue(gpsData.c_str());
+                pCharacteristic->notify();
+                Serial.println("📤 Sent GPS coordinates for plotting: " + gpsData);
+                Serial.println("   Raw: " + String(gpsLatitude, 6) + "," + String(gpsLongitude, 6));
+                Serial.println("   Converted: " + String(latDecimal, 6) + "," + String(lonDecimal, 6));
+              } else {
+                Serial.println("⚠️ GPS fix acquired but coordinates are 0.0,0.0 - not sending");
+              }
+            }
+          } else {
+            // Show GPS status even without fix
+            static unsigned long lastGPSStatus = 0;
+            if (millis() - lastGPSStatus >= 10000) { // Every 10 seconds
+              Serial.println("🛰️ GPS Status: " + String(GPS.satellites) + " satellites visible, no fix yet");
+              Serial.println("   Raw NMEA: " + String(nmea));
+              lastGPSStatus = millis();
+            }
+          }
+        } else {
+          Serial.println("❌ GPS Parse Error: " + String(nmea));
+        }
+      }
+    }
+  }
+
   // Check for serial input from user
   if (Serial.available() > 0) {
     String userInput = Serial.readStringUntil('\n');
@@ -180,16 +276,51 @@ void loop() {
     }
   }
 
-  // Send test data every 5 seconds when connected
+  // Send GPS data every 5 seconds when connected (only real coordinates)
   if (deviceConnected) {
     static unsigned long lastSend = 0;
     if (millis() - lastSend >= 5000) {
-      String testData = "Test data from ESP32: " + String(millis());
-      pCharacteristic->setValue(testData.c_str());
-      pCharacteristic->notify();
-      Serial.println("📤 Sent test data: " + testData);
+      if (gpsHasFix && (gpsLatitude != 0.0 || gpsLongitude != 0.0)) {
+        // Convert from degrees+decimal minutes to decimal degrees
+        float latDecimal = GPS.latitudeDegrees + (GPS.latitude / 60.0);
+        float lonDecimal = GPS.longitudeDegrees + (GPS.longitude / 60.0);
+        
+        String gpsData = String(latDecimal, 6) + "," + String(lonDecimal, 6);
+        pCharacteristic->setValue(gpsData.c_str());
+        pCharacteristic->notify();
+        Serial.println("📡 Sent GPS data: " + gpsData + " (Fix: " + String(gpsSatellites) + " sats)");
+      } else {
+        Serial.println("📡 GPS Status: No fix or coordinates are 0.0,0.0 - not sending");
+      }
       lastSend = millis();
     }
+  }
+  
+  // Update LCD with GPS status every 2 seconds
+  static unsigned long lastLCDUpdate = 0;
+  if (millis() - lastLCDUpdate >= 2000) {
+    if (deviceConnected) {
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("BLE: CONNECTED");
+      lcd.setCursor(0, 1);
+      if (gpsHasFix) {
+        lcd.print("GPS: FIX (" + String(gpsSatellites) + "sats)");
+      } else {
+        lcd.print("GPS: NO FIX");
+      }
+    } else {
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("BLE: WAITING");
+      lcd.setCursor(0, 1);
+      if (gpsHasFix) {
+        lcd.print("GPS: FIX (" + String(gpsSatellites) + "sats)");
+      } else {
+        lcd.print("GPS: NO FIX");
+      }
+    }
+    lastLCDUpdate = millis();
   }
   
   // Handle disconnection
